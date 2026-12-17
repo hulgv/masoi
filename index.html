@@ -192,6 +192,7 @@
     ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.3); border-radius: 9999px; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.5); }
   </style>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400;0,9..144,600;0,9..144,700;1,9..144,400&display=swap&subset=vietnamese" rel="stylesheet">
 </head>
 <body id="appBody" class="night-sky-bg antialiased selection:bg-amber-400/30 selection:text-amber-100">
   <!-- Ambient Particle Canvas -->
@@ -435,6 +436,7 @@
     // 3. APPLICATION STATE
     // =========================================================================
     const state = {
+      lobbyChats: [],
       screen: 'home', // 'home' | 'lobby' | 'game'
       mode: 'online_host',  // 'online_host' | 'online_guest'
       myId: null,
@@ -455,7 +457,7 @@
         hunter: 0,
         villager: 2
       },
-      discussSeconds: 90,
+      discussSeconds: 180,
 
       // Active Game State (Authoritative on Host / Local)
       game: null,
@@ -1037,11 +1039,53 @@
       }
     }
 
+    const VOTE_SECONDS = 20;
+    let voteInterval = null;
+    function startVoteTimer() {
+      clearInterval(voteInterval);
+      const g = state.game;
+      if (!g) return;
+      if (state.mode === 'local') { g.voteTimerLeft = null; return; }
+      g.voteTimerLeft = VOTE_SECONDS;
+      voteInterval = setInterval(() => {
+        const gg = state.game;
+        if (!gg || gg.phase !== 'day_vote') { clearInterval(voteInterval); return; }
+        if (gg.voteTimerLeft > 0) {
+          gg.voteTimerLeft--;
+          if (state.mode === 'online_host') broadcastGameState();
+          updateVoteTimerDOM();
+        } else {
+          clearInterval(voteInterval);
+          gg.players.filter(p => p.alive && !gg.dayVotes[p.id]).forEach(p => { gg.dayVotes[p.id] = 'skip'; });
+          gg.logs.unshift({ round: gg.round, text: '⏱️ Hết giờ bỏ phiếu. Người chưa chọn được tính là bỏ qua.', type: 'safe' });
+          resolveDayVote();
+        }
+      }, 1000);
+    }
+    function updateVoteTimerDOM() {
+      const g = state.game;
+      const t = document.getElementById('voteTimerText');
+      if (!g || !t) return;
+      const left = Math.max(0, g.voteTimerLeft);
+      t.textContent = left + 's';
+      const bar = document.getElementById('voteTimerBar');
+      if (bar) bar.style.width = (left / VOTE_SECONDS * 100) + '%';
+      const box = t.closest('.vote-timer');
+      if (box) box.classList.toggle('is-hot', left <= 5);
+      if (left > 0 && left <= 5) Sound.tick();
+    }
+    function voteTimerBar(g) {
+      if (g.voteTimerLeft == null) return '';
+      const t = Math.max(0, g.voteTimerLeft);
+      return `<div class="vote-timer ${t <= 5 ? 'is-hot' : ''}"><div><span>Thời gian bỏ phiếu</span><strong id="voteTimerText">${t}s</strong></div><i><b id="voteTimerBar" style="width:${t / VOTE_SECONDS * 100}%"></b></i></div>`;
+    }
+
     function startDayVote() {
       const g = state.game;
       clearInterval(discussInterval);
       g.phase = 'day_vote';
       g.dayVotes = {};
+      g.voteTimerLeft = null;
       state.localSelectedTarget = null;
       state.passCurtainRevealed = false;
 
@@ -1057,10 +1101,12 @@
         }
       });
 
+      startVoteTimer();
       syncAndRender();
     }
 
     function resolveDayVote() {
+      clearInterval(voteInterval);
       const g = state.game;
       const counts = {};
       Object.values(g.dayVotes).forEach(tid => {
@@ -1266,6 +1312,7 @@
     function hostOnlineRoom(hostName) {
       cleanupPeer();
       state.mode = 'online_host';
+      state.lobbyChats = [];
       state.myName = hostName.trim() || 'Chủ phòng';
       state.myId = uid();
       state.roomCode = generateRoomCode();
@@ -1292,6 +1339,7 @@
 
       cleanupPeer();
       state.mode = 'online_guest';
+      state.lobbyChats = [];
       state.myName = guestName.trim() || 'Người chơi';
       state.myId = uid();
       state.roomCode = code;
@@ -1350,6 +1398,11 @@
         player.ready = data.ready === true;
         broadcastLobby();
         render();
+      } else if (data.type === 'lobby_chat' && !state.game) {
+        if (addLobbyChat(data.playerId, data.text)) {
+          broadcastLobby();
+          render();
+        }
       } else if (data.type === 'action' && state.game) {
         applyPlayerAction(data.playerId, data.payload);
       } else if (data.type === 'chat' && state.game) {
@@ -1380,6 +1433,7 @@
         state.players = (data.players || []).map(p => ({ ...p, ready: p.isBot ? true : p.ready === true }));
         state.roleConfig = data.roleConfig;
         state.discussSeconds = data.discussSeconds;
+        state.lobbyChats = data.chats || [];
         state.game = null;
         render();
       } else if (data.type === 'game_sync') {
@@ -1404,8 +1458,18 @@
         type: 'lobby_sync',
         players: state.players.map(p => ({ ...p, ready: p.isBot ? true : p.ready === true })),
         roleConfig: state.roleConfig,
-        discussSeconds: state.discussSeconds
+        discussSeconds: state.discussSeconds,
+        chats: state.lobbyChats
       });
+    }
+
+    function addLobbyChat(playerId, text) {
+      const sender = state.players.find(p => p.id === playerId && !p.isBot);
+      const clean = String(text || '').trim().slice(0, 160);
+      if (!sender || !clean) return false;
+      state.lobbyChats.push({ pid: sender.id, name: sender.name, text: clean, at: Date.now() });
+      if (state.lobbyChats.length > 50) state.lobbyChats.shift();
+      return true;
     }
 
     function sanitizeGameForPlayer(g, viewerId) {
@@ -1552,7 +1616,33 @@
     // =========================================================================
     // 8. RENDERING VIEWS
     // =========================================================================
+    function captureUi() {
+      const ui = { scroll: {}, field: null };
+      document.querySelectorAll('.chat-scroll').forEach(el => {
+        if (el.id) ui.scroll[el.id] = { top: el.scrollTop, near: el.scrollHeight - el.scrollTop - el.clientHeight < 48 };
+      });
+      const a = document.activeElement;
+      if (a && a.id && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA')) {
+        ui.field = { id: a.id, value: a.value, s: a.selectionStart, e: a.selectionEnd };
+      }
+      return ui;
+    }
+    function restoreUi(ui) {
+      document.querySelectorAll('.chat-scroll').forEach(el => {
+        const p = ui.scroll[el.id];
+        el.scrollTop = (!p || p.near) ? el.scrollHeight : p.top;
+      });
+      if (ui.field) {
+        const el = document.getElementById(ui.field.id);
+        if (el && el !== document.activeElement) {
+          el.value = ui.field.value;
+          try { el.focus({ preventScroll: true }); el.setSelectionRange(ui.field.s, ui.field.e); } catch (err) {}
+        }
+      }
+    }
+
     function render() {
+      const ui = captureUi();
       const body = document.getElementById('appBody');
       const main = document.getElementById('mainContainer');
       const btnLeave = document.getElementById('btnLeaveGame');
@@ -1575,6 +1665,7 @@
       if (window.lucide) lucide.createIcons();
       bindViewEvents();
       decorate();
+      restoreUi(ui);
     }
 
 
@@ -1601,7 +1692,7 @@
               <div class="hero-highlights">
                 <span><i data-lucide="users"></i> 4–24 người chơi</span>
                 <span><i data-lucide="shield-check"></i> Vai trò bí mật</span>
-                <span><i data-lucide="cloud"></i> Online hoặc truyền tay</span>
+                <span><i data-lucide="cloud"></i> Chơi online cùng bạn bè</span>
               </div>
               <div class="role-strip" aria-label="Các vai trò trong trò chơi">
                 ${Object.values(ROLES).map(r=>`<span class="role-chip"><b>${r.emoji}</b>${r.name}</span>`).join('')}
@@ -1643,15 +1734,6 @@
                 </div>
               </article>
             </div>
-
-            <details class="local-setup">
-              <summary><span class="local-summary-icon"><i data-lucide="smartphone"></i></span><span><b>Chơi truyền tay trên một thiết bị</b><small>Mọi người lần lượt nhận máy để xem vai trò bí mật.</small></span><i class="local-chevron" data-lucide="chevron-down"></i></summary>
-              <div class="local-setup-body">
-                <label for="inputLocalRoster">Danh sách người chơi <span>4–24 người · mỗi dòng một tên</span></label>
-                <textarea id="inputLocalRoster" rows="4" maxlength="600" placeholder="An&#10;Bình&#10;Chi&#10;Dũng">${escapeHtml(state.localRosterText || '')}</textarea>
-                <div class="local-setup-footer"><p><i data-lucide="lock-keyhole"></i> Mỗi lượt sẽ có màn che để giữ bí mật vai trò.</p><button id="btnStartLocal" type="button" class="action-secondary"><span>Tạo bàn chơi truyền tay</span><i data-lucide="arrow-right"></i></button></div>
-              </div>
-            </details>
           </section>
 
           <section class="how-preview">
@@ -1736,6 +1818,20 @@
               ${isHost ? `<button id="btnStartMatch" type="button" ${canStart ? '' : 'disabled'} class="start-match-button"><span><i data-lucide="play"></i>Bắt đầu ván đấu</span><small>${!configValid ? 'Hoàn tất cấu hình vai trò trước' : !isLocal && !allReady ? `Chờ mọi người sẵn sàng (${readyCount}/${humanPlayers.length})` : 'Mỗi người sẽ nhận một vai trò bí mật'}</small></button>` : `<div class="waiting-host"><i data-lucide="hourglass"></i><span><b>Đang chờ chủ phòng</b><small>${allReady ? 'Cả phòng đã sẵn sàng. Chờ chủ phòng bắt đầu.' : `Đã có ${readyCount}/${humanPlayers.length} người trong phòng sẵn sàng.`}</small></span></div>`}
             </section>
           </div>
+          ${!isLocal ? `
+          <section class="setup-panel lobby-chat">
+            <div class="panel-heading">
+              <div><span class="section-kicker">Trò chuyện trong phòng</span><h3>Phòng chat</h3></div>
+              <span class="count-pill">${state.lobbyChats.length}</span>
+            </div>
+            <div class="lobby-chat-messages chat-scroll" id="lobbyChatMessages" aria-live="polite">
+              ${state.lobbyChats.length ? state.lobbyChats.map(c => `<div class="chat-msg ${c.pid === state.myId ? 'is-mine' : ''}"><b>${c.pid === state.myId ? 'Bạn' : escapeHtml(c.name)}</b><span>${escapeHtml(c.text)}</span></div>`).join('') : '<p class="chat-empty">Chưa có tin nhắn nào. Hãy chào mọi người trong phòng!</p>'}
+            </div>
+            <form id="lobbyChatForm" class="lobby-chat-form">
+              <input id="lobbyChatInput" type="text" maxlength="160" autocomplete="off" placeholder="Nhắn cho cả phòng…" />
+              <button type="submit" class="action-primary"><i data-lucide="send"></i><span>Gửi</span></button>
+            </form>
+          </section>` : ''}
           <div class="lobby-tip"><i data-lucide="lightbulb"></i><span><b>Mẹo nhỏ:</b> Với 6–8 người, hãy dùng 1 Sói, 1 Tiên Tri, 1 Bảo Vệ, 1 Phù Thủy và thêm Dân Làng cho đủ số người.</span><button id="btnLobbyRules" type="button">Đọc luật chơi <i data-lucide="arrow-up-right"></i></button></div>
         </div>
       `;
@@ -2064,7 +2160,7 @@
               <div class="wolf-consensus ${voteStatus.unanimous ? 'is-agreed' : ''}"><b>${voteStatus.submitted}/${voteStatus.total} Sói đã chọn mục tiêu</b><small>${voteStatus.unanimous ? `Đã thống nhất: ${escapeHtml(agreedTarget ? agreedTarget.name : 'mục tiêu chung')}` : 'Tất cả Sói phải chọn cùng một người thì mục tiêu mới hợp lệ.'}</small></div>
               ${state.mode !== 'local' ? `
                 <div class="wolf-chat-panel">
-                  <div class="wolf-chat-messages" id="wolfChatMessages">
+                  <div class="wolf-chat-messages chat-scroll" id="wolfChatMessages">
                     ${wolfChats.length ? wolfChats.map(c => `<p><b>${escapeHtml(c.name)}:</b> ${escapeHtml(c.text)}</p>`).join('') : '<p class="wolf-chat-empty">Chưa có tin nhắn. Bắt đầu bàn chiến thuật…</p>'}
                   </div>
                   <form id="wolfChatForm" class="wolf-chat-form">
@@ -2317,7 +2413,7 @@
           ${state.mode !== 'local' ? `
             <!-- Online Chat Box -->
             <div class="space-y-3">
-              <div class="h-52 overflow-y-auto p-3 rounded-xl bg-slate-950/60 border border-white/5 space-y-2 text-sm">
+              <div id="dayChatMessages" class="chat-scroll h-52 overflow-y-auto p-3 rounded-xl bg-slate-950/60 border border-white/5 space-y-2 text-sm">
                 ${g.chats.length === 0 ? '<p class="text-slate-500 text-xs text-center pt-16">Chưa có tin nhắn nào. Hãy bắt đầu thảo luận!</p>' :
                   g.chats.map(c => `
                     <div class="${c.alive ? 'text-slate-200' : 'text-slate-500 italic'}">
@@ -2350,6 +2446,10 @@
     }
 
     function renderDayVotePhase(g) {
+      return voteTimerBar(g) + renderDayVotePhaseCore(g);
+    }
+
+    function renderDayVotePhaseCore(g) {
       const alive = g.players.filter(p => p.alive);
       const votedCount = Object.keys(g.dayVotes).length;
 
@@ -2620,7 +2720,7 @@
       const selectDiscussTime = document.getElementById('selectDiscussTime');
       if (selectDiscussTime) {
         selectDiscussTime.onchange = () => {
-          state.discussSeconds = Number(selectDiscussTime.value) || 90;
+          state.discussSeconds = Number(selectDiscussTime.value) || 180;
           broadcastLobby();
         };
       }
@@ -2743,9 +2843,9 @@
           const g = state.game;
           const me = g && g.players.find(p => p.id === state.myId);
           if (!message || !g || !me || !me.alive || me.role !== 'werewolf' || getNightSecondsLeft(g) <= 0) return;
+          input.value = '';
           if (state.mode === 'online_guest') {
             publishMqtt(roomTopic('to_host'), { type: 'wolf_chat', playerId: state.myId, text: message });
-            input.value = '';
           } else {
             g.wolfChats = g.wolfChats || [];
             g.wolfChats.push({ name: me.name, text: message.slice(0, 160), at: Date.now() });
@@ -2858,6 +2958,23 @@
         };
       }
 
+      const lobbyChatForm = document.getElementById('lobbyChatForm');
+      if (lobbyChatForm) {
+        lobbyChatForm.onsubmit = (e) => {
+          e.preventDefault();
+          const inp = document.getElementById('lobbyChatInput');
+          const text = inp ? inp.value.trim().slice(0, 160) : '';
+          if (!text) return;
+          inp.value = '';
+          if (state.mode === 'online_guest') {
+            publishMqtt(roomTopic('to_host'), { type: 'lobby_chat', playerId: state.myId, text });
+          } else if (addLobbyChat(state.myId, text)) {
+            broadcastLobby();
+            render();
+          }
+        };
+      }
+
       const formChat = document.getElementById('formChat');
       if (formChat) {
         formChat.onsubmit = (e) => {
@@ -2865,6 +2982,7 @@
           const inp = document.getElementById('inputChat');
           const text = inp ? inp.value.trim() : '';
           if (!text) return;
+          inp.value = '';
           if (state.mode === 'online_guest') {
             publishMqtt(roomTopic('to_host'), { type: 'chat', playerId: state.myId, text });
           } else if (state.game) {
@@ -2873,7 +2991,6 @@
             if (state.game.chats.length > 50) state.game.chats.shift();
             syncAndRender();
           }
-          inp.value = '';
         };
       }
 
@@ -3667,6 +3784,263 @@
   .wolf-consensus.is-agreed{border-color:rgba(112,205,171,.4);background:rgba(67,161,127,.1)}
   .wolf-consensus.is-agreed b,.wolf-consensus.is-agreed small{color:#a5e4cc}
   @media(max-width:640px){.player-row{flex-wrap:wrap}.player-meta{min-width:calc(100% - 110px)}.ready-toggle{margin-left:auto}.ready-summary{align-items:flex-start}}
+</style>
+
+
+<style id="ma-soi-v6-redesign">
+/* ===== Ma Sói v6 — "Đêm sương": mặt trăng, bóng sói, đèn lồng ===== */
+body#appBody{--ink:#080b13;--deep:#0f1420;--panel:#141a29;--line:rgba(236,230,214,.11);--mist:#93a4bd;--bone:#ece6d6;--lantern:#e6b25a;--lantern-d:#c98f34;--wine:#b3283f;--jade:#62b99c;
+  --r-lg:22px;--r-md:14px;--r-sm:9px;
+  font-family:'Be Vietnam Pro',system-ui,sans-serif!important;color:var(--bone)!important;
+  background:radial-gradient(ellipse 70% 45% at 75% -5%,rgba(147,164,189,.2),transparent 70%),radial-gradient(ellipse 60% 40% at 5% 105%,rgba(179,40,63,.14),transparent 70%),linear-gradient(180deg,#080b13,#0d1220 60%,#0a0d17) fixed!important}
+body#appBody.day-sky-bg{background:radial-gradient(ellipse 70% 45% at 20% -5%,rgba(230,178,90,.26),transparent 70%),linear-gradient(180deg,#1a1320,#201826 60%,#120e18) fixed!important}
+body#appBody h1,body#appBody h2,body#appBody h3,body#appBody h4{font-family:'Fraunces','Cormorant Garamond',Georgia,serif!important;font-weight:600!important;color:var(--bone)!important;letter-spacing:-.01em!important}
+body#appBody #sky .moon{opacity:.35!important}
+body#appBody ::selection{background:rgba(230,178,90,.35);color:#fff}
+body#appBody :focus-visible{outline:2px solid var(--lantern)!important;outline-offset:3px}
+
+/* ---------- Header ---------- */
+body#appBody header{background:rgba(8,11,19,.72)!important;border-bottom:1px solid var(--line)!important;backdrop-filter:blur(16px)}
+body#appBody header h1{font-size:1.25rem!important;font-weight:700!important}
+body#appBody header h1 span{font-family:'Be Vietnam Pro',sans-serif!important;font-size:.72rem!important;color:var(--mist)!important;font-weight:400!important}
+body#appBody .brand-caption{display:none!important}
+body#appBody .brand-mark{width:30px!important;height:30px!important;border-radius:50%!important;border:0!important;background:radial-gradient(circle at 68% 38%,transparent 0 46%,var(--bone) 47%)!important;box-shadow:0 0 18px rgba(236,230,214,.35)!important;transform:rotate(-24deg)}
+body#appBody .nav-action,body#appBody #btnSound{border:1px solid var(--line)!important;background:rgba(236,230,214,.04)!important;color:var(--bone)!important;border-radius:999px!important}
+body#appBody .nav-action:hover,body#appBody #btnSound:hover{border-color:var(--lantern)!important;background:rgba(230,178,90,.1)!important}
+body#appBody #btnLeaveGame{border-radius:999px!important;border-color:rgba(179,40,63,.55)!important;color:#f0a0ae!important}
+
+/* ---------- Panels, modal, inputs ---------- */
+body#appBody .glass-panel{background:linear-gradient(180deg,rgba(22,28,43,.9),rgba(13,17,28,.94))!important;border:1px solid var(--line)!important;border-radius:var(--r-lg)!important;box-shadow:0 24px 60px rgba(0,0,0,.5)!important;animation:none!important}
+body#appBody #modalOverlay{background:rgba(5,7,12,.82)!important}
+body#appBody #modalContent{max-width:34rem!important}
+body#appBody .modal-close{border-radius:50%!important;border:1px solid var(--line)!important;background:transparent!important;color:var(--mist)!important}
+body#appBody input,body#appBody textarea,body#appBody select{background:rgba(8,11,19,.7)!important;border:1px solid var(--line)!important;border-radius:var(--r-md)!important;color:var(--bone)!important;font-family:inherit!important;transition:border-color .2s,box-shadow .2s}
+body#appBody input:focus,body#appBody textarea:focus,body#appBody select:focus{border-color:var(--lantern)!important;box-shadow:0 0 0 3px rgba(230,178,90,.18)!important;outline:none!important}
+body#appBody input::placeholder,body#appBody textarea::placeholder{color:#5f6c82!important}
+
+/* ---------- Nhãn nhỏ: viết thường, không in hoa ---------- */
+body#appBody .eyebrow,body#appBody .section-kicker,body#appBody .card-kicker{display:block;text-transform:lowercase!important;color:var(--mist)!important;font-size:.82rem!important;font-weight:500!important;letter-spacing:0!important}
+body#appBody .eyebrow::first-letter,body#appBody .section-kicker::first-letter,body#appBody .card-kicker::first-letter{text-transform:uppercase}
+body#appBody .eyebrow{display:inline-flex;align-items:center;gap:10px}
+body#appBody .eyebrow-dot{width:8px;height:8px;border-radius:50%;background:var(--wine);box-shadow:0 0 0 4px rgba(179,40,63,.22)}
+
+/* ---------- Nút ---------- */
+body#appBody .action-primary,body#appBody .start-match-button{display:flex;align-items:center;justify-content:center;gap:10px;min-height:52px;padding:0 24px;border:0!important;border-radius:999px!important;background:linear-gradient(180deg,#f0c374,var(--lantern-d))!important;color:#1b1206!important;font-weight:700!important;font-size:.95rem;box-shadow:0 10px 28px rgba(201,143,52,.32),inset 0 1px 0 rgba(255,255,255,.4)!important;cursor:pointer;transition:transform .18s,box-shadow .18s,filter .18s}
+body#appBody .action-primary:hover,body#appBody .start-match-button:not(:disabled):hover{transform:translateY(-2px);filter:brightness(1.07);box-shadow:0 16px 36px rgba(201,143,52,.42)!important}
+body#appBody .action-secondary,body#appBody .mini-action,body#appBody .room-code-box button,body#appBody .lobby-tip button,body#appBody .text-link{display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;padding:0 18px;border:1px solid rgba(236,230,214,.28)!important;border-radius:999px!important;background:rgba(236,230,214,.05)!important;color:var(--bone)!important;font-weight:600!important;font-size:.88rem;cursor:pointer;transition:border-color .2s,background .2s}
+body#appBody .mini-action{min-height:36px;padding:0 14px;font-size:.8rem}
+body#appBody .text-link{border:0!important;background:none!important;color:var(--lantern)!important;padding:0}
+body#appBody .action-secondary:hover,body#appBody .mini-action:hover,body#appBody .room-code-box button:hover,body#appBody .lobby-tip button:hover{border-color:var(--lantern)!important;background:rgba(230,178,90,.12)!important}
+body#appBody .start-match-button{flex-direction:column;gap:2px;width:100%;min-height:64px;margin-top:16px}
+body#appBody .start-match-button span{display:flex;align-items:center;gap:8px;font-size:1.05rem}
+body#appBody .start-match-button small{font-size:.74rem;font-weight:500;opacity:.75}
+body#appBody .start-match-button:disabled{background:rgba(236,230,214,.07)!important;color:#6d7a90!important;box-shadow:none!important;cursor:not-allowed}
+body#appBody button i svg,body#appBody button svg{width:1.05em;height:1.05em}
+
+/* ---------- TRANG CHỦ ---------- */
+body#appBody .home-hero{display:grid;grid-template-columns:1.15fr .85fr;gap:clamp(24px,5vw,72px);align-items:center;padding:clamp(8px,3vw,40px) 0 clamp(36px,6vw,72px);animation:heroIn 1s cubic-bezier(.2,.8,.2,1) both}
+@keyframes heroIn{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
+body#appBody .hero-title{font-size:clamp(2.6rem,6.4vw,5.1rem)!important;line-height:1.02!important;margin:18px 0 22px!important;font-weight:700!important}
+body#appBody .hero-title em{display:block;font-style:italic;font-weight:400;color:var(--mist)}
+body#appBody .home-lead{max-width:34rem;font-size:1.06rem;line-height:1.75;color:#b6c0d1!important}
+body#appBody .hero-highlights{display:flex;flex-wrap:wrap;gap:10px 22px;margin:26px 0 22px;color:var(--bone)!important;font-size:.88rem}
+body#appBody .hero-highlights span{display:inline-flex;align-items:center;gap:8px}
+body#appBody .hero-highlights svg{color:var(--lantern)!important}
+body#appBody .role-strip{display:flex;flex-wrap:wrap;gap:8px}
+body#appBody .role-chip{display:inline-flex;align-items:center;gap:7px;padding:6px 13px 6px 9px;border:1px solid var(--line);border-radius:999px;background:rgba(236,230,214,.04);font-size:.8rem;color:#c7cfdc}
+body#appBody .role-chip b{font-size:1rem}
+
+/* Cửa sổ vòm: trăng, bóng sói, rừng thông */
+body#appBody .hero-art{position:relative;justify-self:center;width:min(100%,380px);aspect-ratio:4/5;border-radius:999px 999px 14px 14px;overflow:hidden;border:1px solid rgba(236,230,214,.28);background:linear-gradient(180deg,#1b2540 0%,#26304d 45%,#3b3f5e 78%,#4a4a66 100%);box-shadow:0 0 0 8px rgba(236,230,214,.04),0 40px 80px rgba(0,0,0,.6)}
+body#appBody .hero-art>*{position:absolute}
+body#appBody .art-orbit{left:50%;top:40%;translate:-50% -50%;border-radius:50%;border:1px solid rgba(236,230,214,.14)!important;background:none!important}
+body#appBody .orbit-one{width:78%;aspect-ratio:1}
+body#appBody .orbit-two{width:98%;aspect-ratio:1}
+body#appBody .art-moon{left:50%;top:40%;width:58%;aspect-ratio:1;translate:-50% -50%;border-radius:50%!important;background:radial-gradient(circle at 36% 32%,#fffdf4,#ece6d6 55%,#c9c3b2);box-shadow:0 0 70px rgba(236,230,214,.5),0 0 160px rgba(147,164,189,.4)!important;animation:moonBreath 7s ease-in-out infinite}
+@keyframes moonBreath{50%{box-shadow:0 0 90px rgba(236,230,214,.62),0 0 190px rgba(147,164,189,.5)}}
+body#appBody .art-forest{left:0;right:0;bottom:0;background-repeat:repeat-x;background-position:bottom;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='90'%3E%3Cpath fill='%2306080e' d='M0 90V70l15-50 15 50 8-15 17-43 17 43 8 15 15-42 15 42 10-8v28z'/%3E%3C/svg%3E")}
+body#appBody .forest-back{height:34%;background-size:150px 112px;opacity:.55}
+body#appBody .forest-front{height:24%;background-size:110px 82px}
+body#appBody .art-wolf{left:50%;bottom:17%;translate:-50% 0;font-size:clamp(4rem,11vw,6.2rem);line-height:1;filter:brightness(0);z-index:2}
+body#appBody .art-seal,body#appBody .art-coordinate{display:none!important}
+
+/* Khu vực vào làng */
+body#appBody .launch-section,body#appBody .how-preview{margin-top:clamp(20px,4vw,40px)}
+body#appBody .launch-section{padding:clamp(20px,3.5vw,38px);border:1px solid var(--line);border-radius:28px;background:linear-gradient(180deg,rgba(20,26,41,.85),rgba(12,16,26,.9));box-shadow:0 30px 70px rgba(0,0,0,.45)}
+body#appBody .section-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:22px}
+body#appBody .section-heading h3,body#appBody .panel-heading h3{font-size:clamp(1.5rem,3vw,2.1rem)!important;margin-top:4px!important}
+body#appBody .live-indicator{display:inline-flex;align-items:center;gap:8px;font-size:.8rem;color:var(--jade)!important}
+body#appBody .live-indicator i{width:8px;height:8px;border-radius:50%;background:var(--jade);box-shadow:0 0 0 0 rgba(98,185,156,.6);animation:livePing 2s infinite}
+@keyframes livePing{70%{box-shadow:0 0 0 9px rgba(98,185,156,0)}100%{box-shadow:0 0 0 0 rgba(98,185,156,0)}}
+body#appBody .name-field{margin-bottom:22px}
+body#appBody .name-field label,body#appBody .local-setup-body label{display:block;margin-bottom:8px;font-size:.85rem;color:var(--mist)!important}
+body#appBody .name-field input{width:100%;min-height:58px;padding:0 20px;font-family:'Fraunces',serif!important;font-size:1.35rem}
+body#appBody .launch-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+body#appBody .launch-card{display:flex;flex-direction:column;justify-content:space-between;gap:20px;padding:26px;border:1px solid var(--line);border-radius:var(--r-lg);background:rgba(236,230,214,.03)}
+body#appBody .launch-card-primary{border-color:rgba(230,178,90,.45);background:linear-gradient(160deg,rgba(230,178,90,.14),rgba(230,178,90,.02) 60%)}
+body#appBody .launch-card h4{font-size:1.5rem!important;margin:6px 0 8px!important}
+body#appBody .launch-card p{font-size:.9rem;line-height:1.65;color:#aab5c7!important}
+body#appBody .launch-icon{display:grid;place-items:center;width:46px;height:46px;border-radius:14px;background:rgba(230,178,90,.16);color:var(--lantern)!important}
+body#appBody .join-icon{background:rgba(147,164,189,.16);color:var(--mist)!important}
+body#appBody .join-controls{display:grid;gap:10px}
+body#appBody .join-controls input{min-height:50px;padding:0 16px;text-align:center;font-size:1.05rem;font-weight:600;letter-spacing:.14em}
+body#appBody .local-setup{margin-top:16px;border:1px dashed rgba(236,230,214,.22);border-radius:var(--r-lg);background:rgba(236,230,214,.02)}
+body#appBody .local-setup summary{display:flex;align-items:center;gap:14px;padding:16px 20px;cursor:pointer;list-style:none}
+body#appBody .local-setup summary::-webkit-details-marker{display:none}
+body#appBody .local-setup summary>span:nth-child(2){flex:1;display:flex;flex-direction:column;gap:2px}
+body#appBody .local-setup summary small{color:var(--mist);font-size:.8rem}
+body#appBody .local-summary-icon{display:grid;place-items:center;width:38px;height:38px;border-radius:12px;background:rgba(236,230,214,.07)}
+body#appBody .local-chevron{transition:transform .25s}
+body#appBody .local-setup[open] .local-chevron{transform:rotate(180deg)}
+body#appBody .local-setup-body{padding:0 20px 20px}
+body#appBody .local-setup-body label span{margin-left:8px;opacity:.7}
+body#appBody textarea#inputLocalRoster{width:100%;padding:14px 16px;line-height:1.7}
+body#appBody .local-setup-footer{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin-top:14px}
+body#appBody .local-setup-footer p{display:flex;align-items:center;gap:8px;font-size:.8rem;color:var(--mist)!important}
+
+/* Nhịp ván đấu: một dòng thời gian ngang */
+body#appBody .how-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:0;position:relative}
+body#appBody .how-grid article{position:relative;padding:24px 22px 8px 0;border-top:1px solid rgba(236,230,214,.25);background:none!important;border-left:0!important;border-right:0!important;border-bottom:0!important;box-shadow:none!important;border-radius:0!important}
+body#appBody .how-grid article::before{content:"";position:absolute;top:-5px;left:0;width:9px;height:9px;border-radius:50%;background:var(--lantern)}
+body#appBody .step-number{display:none!important}
+body#appBody .step-icon{font-size:1.7rem;margin-bottom:10px}
+body#appBody .how-grid h4{font-size:1.25rem!important;margin-bottom:6px!important}
+body#appBody .how-grid p{font-size:.86rem;line-height:1.65;color:#9eabbf!important}
+body#appBody .home-footer{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:56px;padding-top:20px;border-top:1px solid var(--line);font-size:.8rem;color:#66738a!important}
+body#appBody .home-footer span:last-child{font-family:'Fraunces',serif;font-style:italic;font-size:.95rem}
+
+/* ---------- SẢNH CHỜ ---------- */
+body#appBody .lobby-banner{display:flex;align-items:stretch;justify-content:space-between;gap:24px;flex-wrap:wrap;padding:clamp(22px,3.5vw,36px);margin-bottom:20px;border:1px solid var(--line);border-radius:28px;background:radial-gradient(ellipse at 90% 0,rgba(147,164,189,.2),transparent 55%),linear-gradient(180deg,rgba(20,26,41,.9),rgba(12,16,26,.92))}
+body#appBody .lobby-banner h2{font-size:clamp(2rem,4.5vw,3.2rem)!important;margin:14px 0 8px!important;line-height:1.05}
+body#appBody .lobby-banner p{color:#aab5c7!important;max-width:30rem;line-height:1.65}
+body#appBody .lobby-tags{display:flex;flex-wrap:wrap;gap:8px}
+body#appBody .mode-tag,body#appBody .connection-tag{display:inline-flex;align-items:center;gap:7px;padding:6px 13px;border-radius:999px;border:1px solid var(--line);background:rgba(236,230,214,.05);font-size:.78rem;text-transform:none!important;letter-spacing:0!important;color:var(--bone)!important}
+body#appBody .connection-tag i{width:7px;height:7px;border-radius:50%;background:var(--lantern)}
+body#appBody .connection-tag.is-connected i{background:var(--jade);box-shadow:0 0 8px var(--jade)}
+body#appBody .connection-tag.is-error i{background:var(--wine)}
+body#appBody .lobby-error{color:#f0a0ae!important;margin-top:10px}
+/* mã phòng như tấm vé */
+body#appBody .room-code-box{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-width:260px;padding:22px 28px;border-radius:18px;background:linear-gradient(160deg,#f0e6cc,#d9c9a0);color:#241a08!important;box-shadow:0 18px 40px rgba(0,0,0,.45);-webkit-mask:radial-gradient(circle 11px at 0 50%,transparent 98%,#000) left/51% 100% no-repeat,radial-gradient(circle 11px at 100% 50%,transparent 98%,#000) right/51% 100% no-repeat;mask:radial-gradient(circle 11px at 0 50%,transparent 98%,#000) left/51% 100% no-repeat,radial-gradient(circle 11px at 100% 50%,transparent 98%,#000) right/51% 100% no-repeat}
+body#appBody .room-code-box span{font-size:.8rem;color:#5a4a28!important;text-transform:none!important}
+body#appBody .room-code-box strong{font-family:'Fraunces',serif;font-size:clamp(1.7rem,4vw,2.3rem);font-weight:700;letter-spacing:.08em;color:#1d1405!important;user-select:all}
+body#appBody .room-code-box button{min-height:38px;border-color:rgba(36,26,8,.4)!important;background:rgba(36,26,8,.06)!important;color:#241a08!important}
+body#appBody .room-code-box button:hover{background:rgba(36,26,8,.14)!important;border-color:#241a08!important}
+body#appBody .local-seal{display:grid;place-items:center;align-content:center;gap:4px;min-width:200px;padding:22px;border:1px solid rgba(230,178,90,.45);border-radius:18px;color:var(--lantern)!important;text-align:center}
+body#appBody .local-seal b{font-size:2rem}
+body#appBody .local-seal span,body#appBody .local-seal small{font-size:.78rem;text-transform:none!important;color:var(--mist)!important}
+
+body#appBody .lobby-grid{display:grid;grid-template-columns:1fr 1.05fr;gap:20px;align-items:start}
+body#appBody .setup-panel{padding:clamp(18px,3vw,28px);border:1px solid var(--line);border-radius:var(--r-lg);background:linear-gradient(180deg,rgba(20,26,41,.82),rgba(12,16,26,.88))}
+body#appBody .panel-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:12px;margin-bottom:18px}
+body#appBody .count-pill{display:inline-block;margin-left:8px;padding:2px 12px;border-radius:999px;background:rgba(230,178,90,.16);color:var(--lantern)!important;font:600 .85rem 'Be Vietnam Pro',sans-serif;vertical-align:middle}
+body#appBody .player-list{display:flex;flex-direction:column;gap:8px;max-height:520px;overflow-y:auto;padding-right:4px}
+body#appBody .player-row{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:rgba(236,230,214,.035);transition:border-color .2s,background .2s}
+body#appBody .player-row:hover{border-color:rgba(230,178,90,.4);background:rgba(230,178,90,.06)}
+body#appBody .player-index{width:22px;font-size:.74rem;color:#5f6c82!important;text-align:center}
+body#appBody .player-avatar{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:50%;background:linear-gradient(145deg,#2c3957,#18213a);border:1px solid rgba(147,164,189,.4);font:700 1.1rem 'Fraunces',serif;color:var(--bone)!important}
+body#appBody .player-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+body#appBody .player-meta b{font-size:.95rem;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+body#appBody .player-meta small{font-size:.74rem;color:var(--mist)!important}
+body#appBody .ready-state{font-size:.72rem!important}
+body#appBody .ready-state.is-ready{color:var(--jade)!important}
+body#appBody .ready-state.is-not-ready{color:var(--lantern)!important}
+body#appBody .player-flags{display:flex;gap:5px}
+body#appBody .player-flag{padding:2px 8px;border-radius:999px;font-size:.66rem;font-weight:700;border:1px solid var(--line);color:var(--mist)!important;text-transform:none!important}
+body#appBody .host-flag{border-color:rgba(230,178,90,.55);color:var(--lantern)!important}
+body#appBody .you-flag{border-color:rgba(98,185,156,.55);color:var(--jade)!important}
+body#appBody .ready-toggle{min-height:34px!important;padding:0 14px!important;border-radius:999px!important;font-size:.76rem!important;border:1px solid rgba(230,178,90,.55)!important;background:rgba(230,178,90,.1)!important;color:var(--lantern)!important}
+body#appBody .ready-toggle.is-ready{border-color:rgba(98,185,156,.55)!important;background:rgba(98,185,156,.12)!important;color:var(--jade)!important}
+body#appBody .remove-player{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;border:0!important;background:transparent!important;color:#6d7a90!important;cursor:pointer}
+body#appBody .remove-player:hover{background:rgba(179,40,63,.2)!important;color:#f0a0ae!important}
+body#appBody .players-footnote,body#appBody .lobby-tip{display:flex;align-items:center;gap:10px;font-size:.82rem;color:var(--mist)!important}
+body#appBody .players-footnote{margin-top:14px}
+body#appBody .lobby-tip{flex-wrap:wrap;margin-top:20px;padding:14px 18px;border:1px dashed rgba(236,230,214,.2);border-radius:var(--r-md)}
+body#appBody .lobby-tip span{flex:1;min-width:200px}
+body#appBody .lobby-tip svg{color:var(--lantern)}
+body#appBody .role-total-row{display:flex;align-items:center;gap:16px;margin-bottom:16px}
+body#appBody .role-total-row>div:first-child{display:flex;flex-direction:column;gap:2px;min-width:110px}
+body#appBody .role-total-row b{font:700 1.9rem 'Fraunces',serif}
+body#appBody .role-total-row b small{font:500 .8rem 'Be Vietnam Pro',sans-serif;color:var(--mist)}
+body#appBody .role-total-row span{font-size:.78rem;color:var(--mist)!important}
+body#appBody .role-progress{flex:1;height:8px;border-radius:99px;background:rgba(236,230,214,.1);overflow:hidden}
+body#appBody .role-progress i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,var(--lantern-d),var(--lantern));transition:width .4s}
+body#appBody .role-config-list{display:flex;flex-direction:column;gap:8px}
+body#appBody .role-config-row{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:rgba(236,230,214,.03)}
+body#appBody .role-config-emoji{display:grid;place-items:center;flex:none;width:42px;height:42px;border-radius:12px;background:rgba(236,230,214,.07);font-size:1.4rem}
+body#appBody .role-config-info{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+body#appBody .role-config-info b{font-size:.95rem;color:var(--bone)!important}
+body#appBody .role-config-info small{font-size:.76rem;line-height:1.45;color:var(--mist)!important}
+body#appBody .role-stepper{display:flex;align-items:center;gap:2px;padding:3px;border:1px solid var(--line);border-radius:999px;background:rgba(8,11,19,.6)}
+body#appBody .role-stepper button{width:32px;height:32px;border-radius:50%;border:0!important;background:rgba(236,230,214,.08)!important;color:var(--bone)!important;font-size:1.1rem;cursor:pointer;transition:background .15s}
+body#appBody .role-stepper button:hover:not(:disabled){background:var(--lantern)!important;color:#1b1206!important}
+body#appBody .role-stepper button:disabled{opacity:.3;cursor:not-allowed}
+body#appBody .role-stepper b,body#appBody .role-count-readonly{min-width:30px;text-align:center;font:700 1.05rem 'Fraunces',serif}
+body#appBody .timer-setting{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding-top:16px;border-top:1px solid var(--line);font-size:.88rem}
+body#appBody .timer-setting label{display:flex;align-items:center;gap:8px;color:var(--mist)!important}
+body#appBody .timer-setting select{min-height:40px;padding:0 14px;border-radius:999px!important}
+body#appBody .setup-warning,body#appBody .setup-success{display:flex;align-items:flex-start;gap:10px;margin-top:14px;padding:12px 14px;border-radius:var(--r-md);font-size:.83rem;line-height:1.55}
+body#appBody .setup-warning{border:1px solid rgba(179,40,63,.5);background:rgba(179,40,63,.1);color:#f2b3be!important}
+body#appBody .setup-success{border:1px solid rgba(98,185,156,.4);background:rgba(98,185,156,.08);color:#a9e0cd!important}
+body#appBody .ready-summary{border-radius:var(--r-md)!important}
+body#appBody .waiting-host{display:flex;align-items:center;gap:14px;margin-top:16px;padding:16px;border:1px dashed rgba(230,178,90,.45);border-radius:var(--r-md);color:var(--lantern)}
+body#appBody .waiting-host svg{animation:hourTurn 3s ease-in-out infinite}
+@keyframes hourTurn{50%{transform:rotate(180deg)}}
+body#appBody .waiting-host span{display:flex;flex-direction:column;gap:2px}
+body#appBody .waiting-host small{color:var(--mist)}
+
+body#appBody .join-controls input{width:100%!important;min-width:0!important;flex:none!important;text-transform:uppercase}
+body#appBody .launch-card{align-items:stretch!important}
+body#appBody .join-controls .action-secondary{width:100%!important;margin:0!important}
+
+/* ---------- Trong ván: màn che, thẻ vai, nút hành động ---------- */
+body#appBody #mainContainer button[id^="btn"][class*="font-bold"]{border:0!important;border-radius:999px!important;background:linear-gradient(180deg,#f0c374,var(--lantern-d))!important;color:#1b1206!important;box-shadow:0 10px 26px rgba(201,143,52,.3)!important;transition:transform .18s,filter .18s}
+body#appBody #mainContainer button[id^="btn"][class*="font-bold"]:hover:not(:disabled){transform:translateY(-2px);filter:brightness(1.08)}
+body#appBody #mainContainer button[id^="btn"][class*="font-bold"]:disabled{background:rgba(236,230,214,.08)!important;color:#6d7a90!important;box-shadow:none!important}
+body#appBody #btnConfirmWolf,body#appBody #btnConfirmVote,body#appBody #btnConfirmHunter,body#appBody #btnGoToVote{background:linear-gradient(180deg,#cf3a53,var(--wine))!important;color:#fff!important;box-shadow:0 10px 26px rgba(179,40,63,.4)!important}
+body#appBody .role-card{border-radius:20px!important;border:1px solid rgba(236,230,214,.3)!important}
+body#appBody #phaseBanner>*{border-radius:var(--r-lg)!important;border:1px solid rgba(236,230,214,.25)!important;background:rgba(10,14,24,.92)!important;backdrop-filter:blur(14px)}
+body#appBody #toastContainer>*{border-radius:var(--r-md)!important}
+
+
+/* Đồng hồ bỏ phiếu 20 giây */
+body#appBody .vote-timer{margin-bottom:14px;padding:14px 18px;border:1px solid rgba(230,178,90,.4);border-radius:var(--r-md);background:rgba(230,178,90,.07)}
+body#appBody .vote-timer>div{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:10px;font-size:.85rem;color:var(--mist)}
+body#appBody .vote-timer strong{font:700 1.7rem 'Fraunces',serif;color:var(--lantern)}
+body#appBody .vote-timer i{display:block;height:6px;border-radius:99px;background:rgba(236,230,214,.1);overflow:hidden}
+body#appBody .vote-timer b{display:block;height:100%;border-radius:99px;background:var(--lantern);transition:width 1s linear}
+body#appBody .vote-timer.is-hot{border-color:rgba(179,40,63,.7);background:rgba(179,40,63,.1)}
+body#appBody .vote-timer.is-hot strong{color:#f2b3be}
+body#appBody .vote-timer.is-hot b{background:var(--wine)}
+
+
+/* Phòng chat trong sảnh chờ */
+body#appBody .lobby-chat{margin-top:20px}
+body#appBody .lobby-chat-messages{display:flex;flex-direction:column;gap:8px;height:240px;overflow-y:auto;padding:14px;border:1px solid var(--line);border-radius:var(--r-md);background:rgba(8,11,19,.55);scrollbar-width:thin}
+body#appBody .chat-empty{margin:auto;font-size:.85rem;color:#66738a!important;text-align:center}
+body#appBody .chat-msg{max-width:78%;align-self:flex-start;display:flex;flex-direction:column;gap:2px;padding:8px 13px;border-radius:14px 14px 14px 4px;background:rgba(236,230,214,.07);font-size:.9rem;line-height:1.5;overflow-wrap:anywhere}
+body#appBody .chat-msg b{font-size:.74rem;font-weight:600;color:var(--mist)}
+body#appBody .chat-msg.is-mine{align-self:flex-end;border-radius:14px 14px 4px 14px;background:rgba(230,178,90,.18)}
+body#appBody .chat-msg.is-mine b{color:var(--lantern)}
+body#appBody .lobby-chat-form{display:flex;gap:10px;margin-top:12px}
+body#appBody .lobby-chat-form{align-items:stretch}
+body#appBody .lobby-chat-form input{flex:1 1 0%!important;width:auto!important;min-width:0!important;min-height:48px;padding:0 20px;font-size:.95rem;border-radius:999px!important}
+body#appBody .lobby-chat-form .action-primary{flex:none!important;width:auto!important;min-width:96px;min-height:48px;margin:0!important;padding:0 24px}
+
+/* ---------- Responsive & chuyển động ---------- */
+@media(max-width:900px){
+  body#appBody .home-hero{grid-template-columns:1fr}
+  body#appBody .hero-art{order:-1;width:min(70%,280px)}
+  body#appBody .lobby-grid,body#appBody .launch-grid{grid-template-columns:1fr}
+  body#appBody .how-grid{grid-template-columns:1fr 1fr;row-gap:20px}
+}
+@media(max-width:560px){
+  body#appBody header h1 span,body#appBody .nav-action span{display:none}
+  body#appBody .how-grid{grid-template-columns:1fr}
+  body#appBody .section-heading{flex-direction:column;align-items:flex-start}
+  body#appBody .room-code-box{width:100%;min-width:0}
+  body#appBody .player-row{flex-wrap:wrap}
+}
+@media(prefers-reduced-motion:reduce){body#appBody .home-hero,body#appBody .art-moon,body#appBody .live-indicator i,body#appBody .waiting-host svg{animation:none!important}}
 </style>
 
 </body>
