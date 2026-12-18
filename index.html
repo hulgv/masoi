@@ -1245,6 +1245,12 @@
           state.mqttClient.publish(roomTopic('to_host'), JSON.stringify({ type: 'leave', playerId: state.myId, sid: state.sid }));
         } catch (e) {}
       }
+      // Chủ phòng rời: đóng phòng, mọi thành viên bị đưa về màn hình chính
+      if (state.mode === 'online_host' && state.mqttClient && state.mqttClient.connected && state.roomCode) {
+        try {
+          state.mqttClient.publish(roomTopic('lobby'), JSON.stringify({ type: 'room_closed' }));
+        } catch (e) {}
+      }
       state.mqttWill = null;
       if (state.mqttClient) {
         try { state.mqttClient.end(true); } catch (e) {}
@@ -1347,6 +1353,14 @@
       autoBalanceRoles(4);
 
       try { localStorage.setItem('masoi_player_name', state.myName); } catch (e) {}
+
+      // Last Will: chủ phòng mất kết nối đột ngột thì broker báo đóng phòng cho mọi người
+      state.mqttWill = {
+        topic: roomTopic('lobby'),
+        payload: JSON.stringify({ type: 'room_closed' }),
+        qos: 0,
+        retain: false
+      };
 
       state.screen = 'lobby';
       render();
@@ -1515,12 +1529,14 @@
         render();
       } else if (data.type === 'error') {
         showToast(data.message, 'error');
-      } else if (data.type === 'kicked') {
+      } else if (data.type === 'kicked' || data.type === 'room_closed') {
+        const closed = data.type === 'room_closed';
         state.mqttWill = null;
         cleanupPeer();
         state.game = null;
+        state.players = [];
         state.screen = 'home';
-        showToast(data.message || 'Bạn đã bị thay thế bởi phiên khác.', 'warn');
+        showToast(closed ? 'Chủ phòng đã thoát nên phòng đã đóng.' : (data.message || 'Bạn đã bị mời ra khỏi phòng.'), 'warn');
         render();
       }
     }
@@ -2803,6 +2819,10 @@
         btn.onclick = () => {
           Sound.click();
           const id = btn.getAttribute('data-remove-player');
+          const removed = state.players.find(p => p.id === id);
+          if (removed && !removed.isBot && state.mode === 'online_host') {
+            publishMqtt(roomTopic('to_guest/' + id), { type: 'kicked', message: 'Bạn đã bị chủ phòng mời ra khỏi phòng.' });
+          }
           state.players = state.players.filter(p => p.id !== id);
           autoBalanceRoles(state.players.length);
           broadcastLobby();
