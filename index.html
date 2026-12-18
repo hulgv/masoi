@@ -466,7 +466,7 @@
       prefillRoom: '',
       localRosterText: '',
       localSelectedTarget: null,
-      localWitchHeal: false,
+      localWitchHeal: null,
       localWitchPoisonTarget: null,
       localSeerResult: null,
       chatInput: ''
@@ -664,7 +664,7 @@
       g.nightStepIdx++;
       state.passCurtainRevealed = false;
       state.localSelectedTarget = null;
-      state.localWitchHeal = false;
+      state.localWitchHeal = null;
       state.localWitchPoisonTarget = null;
       state.localSeerResult = null;
       processCurrentNightStep();
@@ -793,7 +793,7 @@
       g.wolfChats = [];
       state.passCurtainRevealed = false;
       state.localSelectedTarget = null;
-      state.localWitchHeal = false;
+      state.localWitchHeal = null;
       state.localWitchPoisonTarget = null;
       state.localSeerResult = null;
       g.logs.unshift({ round: g.round, text: `🌙 Đêm thứ ${g.round} buông xuống. Cả làng chìm vào giấc ngủ...`, type: 'night' });
@@ -1008,6 +1008,17 @@
       }
     }
 
+    // Vào giờ thảo luận: reset phiếu cũ, đặt lại đồng hồ
+    function enterDayDiscuss(g) {
+      g.phase = 'day_discuss';
+      g.timerLeft = state.discussSeconds;
+      g.dayVotes = {};
+      g.voteTimerLeft = null;
+      state.discussView = 'chat';
+      state.localSelectedTarget = null;
+      startDiscussTimer();
+    }
+
     // Timer for discussion
     let discussInterval = null;
     function startDiscussTimer() {
@@ -1024,7 +1035,7 @@
           updateTimerDOM();
         } else {
           clearInterval(discussInterval);
-          startDayVote();
+          startDayVote(true);
         }
       }, 1000);
     }
@@ -1080,18 +1091,10 @@
       return `<div class="vote-timer ${t <= 5 ? 'is-hot' : ''}"><div><span>Thời gian bỏ phiếu</span><strong id="voteTimerText">${t}s</strong></div><i><b id="voteTimerBar" style="width:${t / VOTE_SECONDS * 100}%"></b></i></div>`;
     }
 
-    function startDayVote() {
-      const g = state.game;
-      clearInterval(discussInterval);
-      g.phase = 'day_vote';
-      g.dayVotes = {};
-      g.voteTimerLeft = null;
-      state.localSelectedTarget = null;
-      state.passCurtainRevealed = false;
-
-      // Bots cast votes automatically
+    // Bot tự bỏ phiếu (chỉ bot chưa có phiếu)
+    function castBotVotes(g) {
       const alive = g.players.filter(p => p.alive);
-      alive.filter(p => p.isBot).forEach(bot => {
+      alive.filter(p => p.isBot && !g.dayVotes[p.id]).forEach(bot => {
         const others = alive.filter(p => p.id !== bot.id);
         if (Math.random() < 0.15 || others.length === 0) {
           g.dayVotes[bot.id] = 'skip';
@@ -1100,6 +1103,22 @@
           g.dayVotes[bot.id] = pick.id;
         }
       });
+    }
+
+    function startDayVote(auto = false) {
+      const g = state.game;
+      clearInterval(discussInterval);
+      g.phase = 'day_vote';
+      if (!g.dayVotes) g.dayVotes = {};   // giữ lại phiếu đã bỏ trong lúc thảo luận
+      g.voteTimerLeft = null;
+      state.localSelectedTarget = null;
+      state.passCurtainRevealed = false;
+
+      castBotVotes(g);
+
+      if (auto && state.mode !== 'local') {
+        g.logs.unshift({ round: g.round, text: `⏱️ Hết giờ thảo luận. Ai chưa bỏ phiếu có ${VOTE_SECONDS} giây để chọn.`, type: 'safe' });
+      }
 
       startVoteTimer();
       syncAndRender();
@@ -1107,6 +1126,7 @@
 
     function resolveDayVote() {
       clearInterval(voteInterval);
+      clearInterval(discussInterval);
       const g = state.game;
       const counts = {};
       Object.values(g.dayVotes).forEach(tid => {
@@ -1189,9 +1209,7 @@
       }
 
       if (next === 'day_discuss') {
-        g.phase = 'day_discuss';
-        g.timerLeft = state.discussSeconds;
-        startDiscussTimer();
+        enterDayDiscuss(g);
         syncAndRender();
       } else {
         g.round++;
@@ -1221,6 +1239,13 @@
     function cleanupPeer() {
       clearInterval(discussInterval);
       clearTimeout(window._mqttFallbackTimer);
+      // Khách rời phòng: báo cho host để xoá khỏi danh sách (tránh bị "ma" trùng tên khi vào lại)
+      if (state.mode === 'online_guest' && state.mqttClient && state.mqttClient.connected && state.myId) {
+        try {
+          state.mqttClient.publish(roomTopic('to_host'), JSON.stringify({ type: 'leave', playerId: state.myId, sid: state.sid }));
+        } catch (e) {}
+      }
+      state.mqttWill = null;
       if (state.mqttClient) {
         try { state.mqttClient.end(true); } catch (e) {}
         state.mqttClient = null;
@@ -1260,7 +1285,8 @@
         clean: true,
         connectTimeout: 8000,
         reconnectPeriod: 2500,
-        keepalive: 25
+        keepalive: 25,
+        will: state.mqttWill || undefined
       });
       state.mqttClient = client;
 
@@ -1341,8 +1367,21 @@
       state.mode = 'online_guest';
       state.lobbyChats = [];
       state.myName = guestName.trim() || 'Người chơi';
-      state.myId = uid();
       state.roomCode = code;
+      // Giữ nguyên ID theo phòng trong cùng tab để F5/vào lại không bị tạo người chơi mới
+      const pidKey = 'masoi_pid_' + code;
+      let savedPid = null;
+      try { savedPid = sessionStorage.getItem(pidKey); } catch (e) {}
+      state.myId = savedPid || uid();
+      try { sessionStorage.setItem(pidKey, state.myId); } catch (e) {}
+      state.sid = Math.random().toString(36).slice(2, 10);
+      // Last Will: nếu mất kết nối đột ngột (tắt tab, mất mạng) broker tự báo host
+      state.mqttWill = {
+        topic: roomTopic('to_host'),
+        payload: JSON.stringify({ type: 'leave', playerId: state.myId, sid: state.sid }),
+        qos: 0,
+        retain: false
+      };
       state.peerStatus = 'connecting';
       try { localStorage.setItem('masoi_player_name', state.myName); } catch (e) {}
 
@@ -1352,7 +1391,7 @@
       connectMqtt((client) => {
         client.subscribe(roomTopic('lobby'));
         client.subscribe(roomTopic('to_guest/' + state.myId));
-        publishMqtt(roomTopic('to_host'), { type: 'join', playerId: state.myId, name: state.myName });
+        publishMqtt(roomTopic('to_host'), { type: 'join', playerId: state.myId, name: state.myName, sid: state.sid });
         showToast('Đã gửi yêu cầu vào phòng ' + code, 'success');
       });
     }
@@ -1360,7 +1399,17 @@
     function handleHostReceiveData(data) {
       if (!data || !data.type) return;
       if (data.type === 'join') {
-        const existing = state.players.find(p => p.id === data.playerId);
+        let existing = state.players.find(p => p.id === data.playerId);
+        // Dọn "bóng ma": cùng tên nhưng khác ID (người cũ đã thoát/mất kết nối) khi còn ở sảnh
+        if (!existing && !state.game && data.name) {
+          const key = String(data.name).trim().toLocaleLowerCase('vi');
+          const ghosts = state.players.filter(p => !p.isBot && !p.isHost && p.id !== data.playerId &&
+            String(p.name).trim().toLocaleLowerCase('vi') === key);
+          if (ghosts.length) {
+            ghosts.forEach(gh => publishMqtt(roomTopic('to_guest/' + gh.id), { type: 'kicked', message: 'Có người khác vừa vào phòng bằng cùng tên nên phiên cũ của bạn đã bị thay thế.' }));
+            state.players = state.players.filter(p => !ghosts.includes(p));
+          }
+        }
         if (state.game && !existing) {
           publishMqtt(roomTopic('to_guest/' + data.playerId), { type: 'error', message: 'Ván đấu đang diễn ra, không thể vào giữa chừng!' });
           return;
@@ -1376,12 +1425,14 @@
             isBot: false,
             isHost: false,
             connected: true,
-            ready: false
+            ready: false,
+            sid: data.sid || null
           });
           autoBalanceRoles(state.players.length);
           showToast(`${data.name} đã vào phòng`, 'info');
         } else {
           existing.connected = true;
+          if (data.sid) existing.sid = data.sid;
         }
         if (state.game) {
           publishMqtt(roomTopic('to_guest/' + data.playerId), {
@@ -1389,6 +1440,21 @@
             game: sanitizeGameForPlayer(state.game, data.playerId)
           });
         } else {
+          broadcastLobby();
+        }
+        render();
+      } else if (data.type === 'leave') {
+        const leaver = state.players.find(p => p.id === data.playerId && !p.isBot && !p.isHost);
+        if (!leaver) return;
+        // Bỏ qua tin "rời" cũ nếu người này đã vào lại bằng phiên mới
+        if (leaver.sid && data.sid && leaver.sid !== data.sid) return;
+        if (state.game) {
+          leaver.connected = false;
+          broadcastGameState();
+        } else {
+          state.players = state.players.filter(p => p.id !== leaver.id);
+          autoBalanceRoles(state.players.length);
+          showToast(`${leaver.name} đã rời phòng`, 'info');
           broadcastLobby();
         }
         render();
@@ -1449,6 +1515,13 @@
         render();
       } else if (data.type === 'error') {
         showToast(data.message, 'error');
+      } else if (data.type === 'kicked') {
+        state.mqttWill = null;
+        cleanupPeer();
+        state.game = null;
+        state.screen = 'home';
+        showToast(data.message || 'Bạn đã bị thay thế bởi phiên khác.', 'warn');
+        render();
       }
     }
 
@@ -1470,6 +1543,15 @@
       state.lobbyChats.push({ pid: sender.id, name: sender.name, text: clean, at: Date.now() });
       if (state.lobbyChats.length > 50) state.lobbyChats.shift();
       return true;
+    }
+
+    // Kênh chat người chết: tin nhắn gửi khi đã chết chỉ người đã chết mới thấy (hết game thì mở hết).
+    function chatsVisibleTo(g, viewerId) {
+      const chats = g.chats || [];
+      if (g.phase === 'game_over') return chats;
+      const viewer = g.players.find(p => p.id === viewerId);
+      if (viewer && !viewer.alive) return chats;
+      return chats.filter(c => c.alive);
     }
 
     function sanitizeGameForPlayer(g, viewerId) {
@@ -1494,16 +1576,17 @@
         if (t) seerResult = { targetId: t.id, name: t.name, isWolf: t.role === 'werewolf' };
       }
 
-      // Only reveal wolfTarget to witch (if witch has heal potion) and wolves
+      // Chỉ Ma Sói mới biết mục tiêu của bầy sói (Phù Thủy cũng không được biết)
       const canSeeWolfTarget =
         isGameOver ||
-        (viewer && viewer.role === 'werewolf') ||
-        (viewer && viewer.role === 'witch' && g.witchPotions.heal);
+        (viewer && viewer.role === 'werewolf');
 
       return {
         ...g,
         players: sanitizedPlayers,
         seerResultForMe: seerResult,
+        chats: chatsVisibleTo(g, viewerId),
+        dayVotes: Object.fromEntries(Object.entries(g.dayVotes || {}).map(([k, v]) => [k, k === viewerId ? v : 'hidden'])),
         aliveWolfCount: g.players.filter(p => p.alive && p.role === 'werewolf').length,
         wolfChats: viewer && viewer.role === 'werewolf' ? (g.wolfChats || []) : [],
         nightActions: {
@@ -1574,7 +1657,7 @@
         }
       } else if (payload.kind === 'night_witch') {
         if (getNightSecondsLeft(g) === 0) return;
-        if (payload.heal && g.witchPotions.heal) {
+        if (payload.heal && g.witchPotions.heal && g.nightActions.wolfTarget) {
           g.nightActions.witchHeal = true;
           g.witchPotions.heal = false;
         }
@@ -1601,9 +1684,16 @@
         g.nightActions.seerTarget = payload.targetId;
         advanceNightRole();
       } else if (payload.kind === 'day_vote') {
-        g.dayVotes[playerId] = payload.targetId;
+        if (g.phase !== 'day_discuss' && g.phase !== 'day_vote') return;
+        const voter = g.players.find(p => p.id === playerId);
+        if (!voter || !voter.alive || g.dayVotes[playerId]) return;
+        const t = payload.targetId;
+        if (t !== 'skip' && !g.players.some(p => p.id === t && p.alive && p.id !== playerId)) return;
+        g.dayVotes[playerId] = t;
         const alive = g.players.filter(p => p.alive);
-        if (alive.every(p => g.dayVotes[p.id])) {
+        // Mọi người thật còn sống đã bỏ phiếu -> chốt luôn (bot bỏ phiếu bù)
+        if (alive.filter(p => !p.isBot).every(p => g.dayVotes[p.id])) {
+          castBotVotes(g);
           resolveDayVote();
         } else {
           syncAndRender();
@@ -2195,8 +2285,9 @@
       }
 
       if (currentRoleKey === 'witch') {
-        const wolfVictimId = g.nightActions.wolfTarget || null;
-        const wolfVictim = g.players.find(p => p.id === wolfVictimId);
+        const healChoice = state.localWitchHeal; // null = chưa chọn, true = cứu, false = không cứu
+        const mustChooseHeal = !!g.witchPotions.heal;
+        const canConfirmWitch = !mustChooseHeal || healChoice !== null;
         const poisonCandidates = alivePlayers.filter(p => p.id !== activeActor.id);
 
         return `
@@ -2214,16 +2305,18 @@
               <div class="flex items-center justify-between">
                 <span class="text-sm font-bold text-emerald-300">💚 Bình Cứu (${g.witchPotions.heal ? 'Còn 1' : 'Đã hết'})</span>
               </div>
-              ${g.witchPotions.heal ? (
-                wolfVictim ? `
-                  <p class="text-sm text-slate-300">Đêm nay Ma Sói đã tấn công <strong class="text-rose-400">${escapeHtml(wolfVictim.name)}</strong>.</p>
-                  <button id="btnToggleWitchHeal" type="button" class="px-4 py-2 rounded-lg text-xs font-bold transition ${
-                    state.localWitchHeal ? 'bg-emerald-500 text-slate-950' : 'bg-white/10 hover:bg-white/15 text-white'
-                  }">
-                    ${state.localWitchHeal ? '✓ Sẽ dùng Bình Cứu đêm nay' : `Cứu ${escapeHtml(wolfVictim.name)}`}
-                  </button>
-                ` : `<p class="text-xs text-slate-400">Đêm nay chưa có ai bị Sói cắn.</p>`
-              ) : `<p class="text-xs text-slate-500">Bạn đã sử dụng bình cứu ở đêm trước.</p>`}
+              ${g.witchPotions.heal ? `
+                <p class="text-sm text-slate-300">Đêm nay Ma Sói đã ra tay, nhưng bạn <strong class="text-amber-300">không biết mục tiêu là ai</strong>. Bạn <strong class="text-white">bắt buộc phải chọn</strong> có dùng Bình Cứu hay không.</p>
+                <div class="grid grid-cols-2 gap-2">
+                  <button type="button" data-witch-heal="yes" class="px-4 py-3 rounded-xl text-sm font-bold border transition ${
+                    healChoice === true ? 'bg-emerald-500 text-slate-950 border-emerald-300 ring-2 ring-emerald-400/50' : 'bg-white/10 hover:bg-white/15 text-white border-white/10'
+                  }">💚 Dùng Bình Cứu</button>
+                  <button type="button" data-witch-heal="no" class="px-4 py-3 rounded-xl text-sm font-bold border transition ${
+                    healChoice === false ? 'bg-slate-500 text-white border-slate-300 ring-2 ring-slate-400/50' : 'bg-white/10 hover:bg-white/15 text-white border-white/10'
+                  }">🚫 Không dùng</button>
+                </div>
+                ${healChoice === null ? '<p class="text-[11px] text-rose-300">Hãy chọn một trong hai để tiếp tục.</p>' : ''}
+              ` : `<p class="text-xs text-slate-500">Bạn đã sử dụng bình cứu ở đêm trước.</p>`}
             </div>
 
             <!-- Poison Section -->
@@ -2249,7 +2342,7 @@
               ` : `<p class="text-xs text-slate-500">Bạn đã sử dụng bình độc ở đêm trước.</p>`}
             </div>
 
-            <button id="btnConfirmWitch" type="button" class="w-full py-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold text-sm transition">
+            <button id="btnConfirmWitch" type="button" ${canConfirmWitch ? '' : 'disabled'} class="w-full py-3 rounded-xl font-bold text-sm transition ${canConfirmWitch ? 'bg-purple-600 hover:bg-purple-500 text-white' : 'bg-slate-800 text-slate-500 cursor-not-allowed'}">
               Hoàn tất & Đi ngủ
             </button>
           </div>
@@ -2396,6 +2489,42 @@
       const m = Math.floor(g.timerLeft / 60);
       const s = g.timerLeft % 60;
       const isHost = state.mode === 'local' || state.mode === 'online_host';
+      const visibleChats = chatsVisibleTo(g, state.myId);
+      const meDiscuss = g.players.find(p => p.id === state.myId);
+      const iAmDead = !!(meDiscuss && !meDiscuss.alive);
+      const isLocal = state.mode === 'local';
+      const aliveD = g.players.filter(p => p.alive);
+      const humansD = aliveD.filter(p => !p.isBot);
+      const votedHumans = humansD.filter(p => g.dayVotes && g.dayVotes[p.id]).length;
+      const iVoted = !!(meDiscuss && g.dayVotes && g.dayVotes[meDiscuss.id]);
+      const canVote = !isLocal && meDiscuss && meDiscuss.alive && !iVoted;
+
+      // Mỗi ngày mở lại bằng màn chat
+      if (state.discussViewRound !== g.round) { state.discussViewRound = g.round; state.discussView = 'chat'; }
+      const showVoteView = canVote && state.discussView === 'vote';
+
+      const progress = `<p class="text-center text-xs text-slate-400">🗳️ ${votedHumans}/${humansD.length} người chơi đã bỏ phiếu</p>`;
+      let discussFooter = '';
+      if (isLocal) {
+        discussFooter = `
+          <button id="btnGoToVote" type="button" class="w-full py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-400 hover:to-rose-500 text-white font-bold text-sm shadow-lg transition">
+            Kết thúc thảo luận — Chuyển sang Bỏ Phiếu ⚖️
+          </button>`;
+      } else if (!showVoteView) {
+        discussFooter = `
+          ${progress}
+          ${canVote ? `<button id="btnOpenVoteView" type="button" class="w-full py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-400 hover:to-rose-500 text-white font-bold text-sm shadow-lg transition">⚖️ Bỏ phiếu ngay</button>` : ''}
+          ${iVoted ? `<p class="text-center text-xs text-emerald-400">✅ Bạn đã bỏ phiếu. Thảo luận vẫn tiếp tục cho đến khi mọi người bỏ phiếu hoặc hết giờ.</p>` : ''}
+          ${!canVote && !iVoted ? `<p class="text-center text-xs text-slate-400">Chờ mọi người bỏ phiếu hoặc hết giờ thảo luận...</p>` : ''}
+          ${state.mode === 'online_host' ? `<button id="btnGoToVote" type="button" class="w-full py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300 font-semibold text-xs transition">Kết thúc thảo luận sớm — sang vòng bỏ phiếu ${VOTE_SECONDS}s</button>` : ''}`;
+      }
+
+      const voteViewHtml = showVoteView ? `
+        <div class="space-y-3">
+          ${renderVoteGrid(meDiscuss, aliveD, votedHumans + aliveD.filter(p => p.isBot && g.dayVotes && g.dayVotes[p.id]).length)}
+          <button id="btnBackToChat" type="button" class="w-full py-2.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 font-semibold text-sm transition">← Quay lại chat thảo luận</button>
+          ${progress}
+        </div>` : '';
 
       return `
         <div class="glass-panel rounded-2xl p-6 space-y-6">
@@ -2410,12 +2539,13 @@
             </div>
           </div>
 
-          ${state.mode !== 'local' ? `
+          ${showVoteView ? voteViewHtml : state.mode !== 'local' ? `
             <!-- Online Chat Box -->
             <div class="space-y-3">
+              ${iAmDead ? '<p class="text-xs text-slate-400 text-center">👻 Bạn đã chết — tin nhắn của bạn chỉ người đã chết mới thấy.</p>' : ''}
               <div id="dayChatMessages" class="chat-scroll h-52 overflow-y-auto p-3 rounded-xl bg-slate-950/60 border border-white/5 space-y-2 text-sm">
-                ${g.chats.length === 0 ? '<p class="text-slate-500 text-xs text-center pt-16">Chưa có tin nhắn nào. Hãy bắt đầu thảo luận!</p>' :
-                  g.chats.map(c => `
+                ${visibleChats.length === 0 ? '<p class="text-slate-500 text-xs text-center pt-16">Chưa có tin nhắn nào. Hãy bắt đầu thảo luận!</p>' :
+                  visibleChats.map(c => `
                     <div class="${c.alive ? 'text-slate-200' : 'text-slate-500 italic'}">
                       <span class="font-bold text-sky-400">${escapeHtml(c.name)}${c.alive ? '' : ' (Ma)'}:</span>
                       <span>${escapeHtml(c.text)}</span>
@@ -2436,11 +2566,7 @@
             </div>
           `}
 
-          ${isHost ? `
-            <button id="btnGoToVote" type="button" class="w-full py-3.5 rounded-xl bg-gradient-to-r from-amber-500 to-rose-600 hover:from-amber-400 hover:to-rose-500 text-white font-bold text-sm shadow-lg transition">
-              Kết thúc thảo luận — Chuyển sang Bỏ Phiếu ⚖️
-            </button>
-          ` : `<p class="text-center text-xs text-slate-400">Chờ hết giờ hoặc chủ phòng chuyển sang bỏ phiếu...</p>`}
+          ${discussFooter}
         </div>
       `;
     }
@@ -2855,14 +2981,13 @@
         };
       }
 
-      const btnToggleWitchHeal = document.getElementById('btnToggleWitchHeal');
-      if (btnToggleWitchHeal) {
-        btnToggleWitchHeal.onclick = () => {
+      document.querySelectorAll('[data-witch-heal]').forEach(btn => {
+        btn.onclick = () => {
           Sound.click();
-          state.localWitchHeal = !state.localWitchHeal;
+          state.localWitchHeal = btn.getAttribute('data-witch-heal') === 'yes';
           render();
         };
-      }
+      });
 
       document.querySelectorAll('[data-witch-poison]').forEach(btn => {
         btn.onclick = () => {
@@ -2877,9 +3002,10 @@
       if (btnConfirmWitch) {
         btnConfirmWitch.onclick = () => {
           Sound.click();
-          const heal = state.localWitchHeal;
+          if (state.game && state.game.witchPotions.heal && state.localWitchHeal === null) return; // phải chọn cứu / không cứu
+          const heal = state.localWitchHeal === true;
           const poisonTarget = state.localWitchPoisonTarget;
-          state.localWitchHeal = false;
+          state.localWitchHeal = null;
           state.localWitchPoisonTarget = null;
           state.passCurtainRevealed = false;
           sendActionToHost({ kind: 'night_witch', heal, poisonTarget });
@@ -2938,9 +3064,7 @@
             syncAndRender();
           } else {
             if (!checkWinCondition()) {
-              g.phase = 'day_discuss';
-              g.timerLeft = state.discussSeconds;
-              startDiscussTimer();
+              enterDayDiscuss(g);
             }
             syncAndRender();
           }
@@ -2994,6 +3118,25 @@
         };
       }
 
+      const btnOpenVoteView = document.getElementById('btnOpenVoteView');
+      if (btnOpenVoteView) {
+        btnOpenVoteView.onclick = () => {
+          Sound.click();
+          state.discussView = 'vote';
+          state.localSelectedTarget = null;
+          render();
+        };
+      }
+      const btnBackToChat = document.getElementById('btnBackToChat');
+      if (btnBackToChat) {
+        btnBackToChat.onclick = () => {
+          Sound.click();
+          state.discussView = 'chat';
+          state.localSelectedTarget = null;
+          render();
+        };
+      }
+
       const btnGoToVote = document.getElementById('btnGoToVote');
       if (btnGoToVote) {
         btnGoToVote.onclick = () => {
@@ -3010,6 +3153,7 @@
           const targetId = state.localSelectedTarget;
           state.localSelectedTarget = null;
           state.passCurtainRevealed = false;
+          state.discussView = 'chat';   // bỏ phiếu xong thì quay lại xem chat
 
           if (state.mode === 'local') {
             const alive = g.players.filter(p => p.alive);
